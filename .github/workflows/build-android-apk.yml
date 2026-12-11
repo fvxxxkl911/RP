@@ -1,0 +1,442 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_name:
+        description: "指定要构建的 ZIP 文件名（留空 = 自动检测最新版本）"
+        required: false
+        default: ""
+        type: string
+      build_type:
+        description: "APK variant"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - debug
+          - release
+      allow_version_mismatch:
+        description: "ZIP 文件名版本与 package.json 不一致时仍继续构建"
+        required: false
+        default: false
+        type: boolean
+      retention_days:
+        description: "Artifact retention days, 1-90"
+        required: false
+        default: "30"
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+      - "LICENSE"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Detect latest ZIP, test, assemble APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Detect latest ZIP
+        shell: bash
+        env:
+          REQUESTED_ZIP: ${{ inputs.zip_name }}
+          ALLOW_VERSION_MISMATCH: ${{ inputs.allow_version_mismatch && '1' || '0' }}
+        run: |
+          set -euo pipefail
+
+          echo "Commit: $GITHUB_SHA"
+
+          python3 <<'PYTHON'
+          import json
+          import os
+          import re
+          import shutil
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          ws = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          requested = (os.environ.get("REQUESTED_ZIP") or "").strip()
+          allow_mismatch = (os.environ.get("ALLOW_VERSION_MISMATCH") or "0") == "1"
+          env_file = Path(os.environ["GITHUB_ENV"])
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          def set_env(key, value):
+              with env_file.open("a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={value}\n")
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          # RP-Hub-Android-1.2.16.zip / RP-Hub-Android-v1.2.16-beta.zip / ...-1.2.16-webdav.zip
+          NAME_RE = re.compile(
+              r"^RP-Hub-Android-v?(\d+(?:\.\d+)+)(?:[-_.]?([A-Za-z0-9.\-]*))?\.zip$"
+          )
+
+          def parse(name):
+              match = NAME_RE.match(name)
+              if match is None:
+                  return None
+              core = tuple(int(part) for part in match.group(1).split("."))
+              suffix = (match.group(2) or "").strip("-_.")
+              return core, suffix
+
+          def sort_key(core, suffix):
+              # 1.2 与 1.2.16 比较时补零；同版本号下正式版（无后缀）排在预发布前面。
+              padded = core + (0,) * (4 - len(core))
+              return (padded, 1 if not suffix else 0, suffix)
+
+          search_dirs = [ws, ws / "packages"]
+
+          def locate(name):
+              for base in search_dirs:
+                  candidate = base / name
+                  if candidate.is_file():
+                      return candidate
+              return None
+
+          candidates = []
+          for base in search_dirs:
+              if not base.is_dir():
+                  continue
+              for path in sorted(base.glob("RP-Hub-Android-*.zip")):
+                  if not path.is_file():
+                      continue
+                  parsed = parse(path.name)
+                  if parsed is None:
+                      print(f"skip (unrecognised name): {path.name}")
+                      continue
+                  candidates.append((sort_key(*parsed), path, parsed))
+
+          if requested:
+              selected = locate(requested)
+              if selected is None:
+                  available = ", ".join(path.name for _, path, _ in candidates) or "(none)"
+                  fail(f"指定的 ZIP 不存在: {requested}；可选: {available}")
+              parsed = parse(selected.name)
+          elif candidates:
+              candidates.sort(key=lambda item: item[0], reverse=True)
+              print("ZIP candidates (newest first):")
+              for _, path, _ in candidates:
+                  print(f"  - {path.name}")
+              _, selected, parsed = candidates[0]
+          else:
+              print("No RP-Hub-Android-*.zip found; building from repository source.")
+              set_env("PROJECT_DIR", str(ws))
+              set_env("BUILT_FROM_ZIP", "0")
+              set_env("SOURCE_KIND", "repository source")
+              set_env("ZIP_NAME", "")
+              set_env("ZIP_VERSION", "")
+              sys.exit(0)
+
+          print(f"Selected ZIP: {selected.name}")
+
+          target = Path(os.environ["RUNNER_TEMP"]) / "rphub-source"
+          shutil.rmtree(target, ignore_errors=True)
+          target.mkdir(parents=True)
+
+          with zipfile.ZipFile(selected) as archive:
+              for entry in archive.infolist():
+                  dest = (target / entry.filename).resolve()
+                  if not dest.is_relative_to(target):
+                      fail(f"Invalid ZIP path: {entry.filename}")
+              archive.extractall(target)
+
+          def is_project(directory):
+              return (
+                  (directory / "package.json").is_file()
+                  and (directory / "android" / "app" / "build.gradle").is_file()
+              )
+
+          roots = [target] + [
+              path
+              for path in sorted(target.iterdir())
+              if path.is_dir() and not path.name.startswith((".", "__"))
+          ]
+          projects = [directory for directory in roots if is_project(directory)]
+          if not projects:
+              fail(
+                  "ZIP 内找不到工程根目录（需同时包含 package.json 与 android/app/build.gradle）"
+              )
+          if len(projects) > 1:
+              print(f"::warning::ZIP 内有多个工程目录，使用 {projects[0].name}")
+          project = projects[0]
+
+          pkg = json.loads((project / "package.json").read_text(encoding="utf-8"))
+          app_version = str(pkg.get("version", "")).strip()
+
+          zip_version = ""
+          if parsed is not None:
+              core, suffix = parsed
+              zip_version = ".".join(str(part) for part in core)
+              allowed = {zip_version}
+              if suffix:
+                  allowed.add(f"{zip_version}-{suffix}")
+              if app_version not in allowed and not allow_mismatch:
+                  fail(
+                      f"ZIP 文件名版本 ({selected.name}) 与 package.json version "
+                      f"({app_version}) 不一致；确认无误可勾选 allow_version_mismatch"
+                  )
+
+          print(f"Project directory: {project}")
+          set_env("PROJECT_DIR", str(project))
+          set_env("BUILT_FROM_ZIP", "1")
+          set_env("SOURCE_KIND", f"uploaded ZIP {selected.name}")
+          set_env("ZIP_NAME", selected.name)
+          set_env("ZIP_VERSION", zip_version)
+
+          if summary_file:
+              with open(summary_file, "a", encoding="utf-8") as fh:
+                  fh.write("### 源码来源\n\n")
+                  fh.write(f"- ZIP：`{selected.name}`\n")
+                  fh.write(f"- package.json version：`{app_version}`\n\n")
+          PYTHON
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Validate project files
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node --version
+          npm --version
+          java -version
+
+          for file in package.json package-lock.json capacitor.config.json \
+            android/app/build.gradle \
+            android/app/src/main/AndroidManifest.xml \
+            android/app/src/main/java/cn/rphub/dev/MainActivity.java \
+            android/app/src/main/java/cn/rphub/dev/RPHubDisplayPlugin.java \
+            android/app/src/main/java/cn/rphub/dev/RPHubWebDavPlugin.java; do
+            if [ ! -f "$file" ]; then
+              echo "::error::Missing expected source file: $PROJECT_DIR/$file"
+              exit 1
+            fi
+          done
+
+          APP_ID="$(node -p "require('./capacitor.config.json').appId")"
+          GRADLE_ID="$(grep -oE 'applicationId +"[^"]+"' android/app/build.gradle | sed -E 's/.*"(.*)"/\1/')"
+          NAMESPACE="$(grep -oE 'namespace *= *"[^"]+"' android/app/build.gradle | sed -E 's/.*"(.*)"/\1/')"
+          echo "Capacitor appId: $APP_ID"
+          echo "Gradle applicationId: $GRADLE_ID"
+          echo "Gradle namespace: $NAMESPACE"
+          [ "$GRADLE_ID" = "$APP_ID" ] || {
+            echo "::error::applicationId mismatch between capacitor.config.json and app/build.gradle"
+            exit 1
+          }
+          [ "$NAMESPACE" = "$APP_ID" ] || {
+            echo "::error::namespace mismatch between capacitor.config.json and app/build.gradle"
+            exit 1
+          }
+
+          echo "APP_ID=$APP_ID" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+          RETENTION="${{ inputs.retention_days || 30 }}"
+          case "$RETENTION" in
+            ''|*[!0-9]*) RETENTION=30 ;;
+          esac
+          if [ "$RETENTION" -lt 1 ] || [ "$RETENTION" -gt 90 ]; then
+            RETENTION=30
+          fi
+          echo "RETENTION=$RETENTION" >> "$GITHUB_ENV"
+
+      - name: Normalize npm lockfile registry
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          npm config set registry https://registry.npmjs.org
+
+          # The supplied lockfile may have been generated with a Tencent mirror.
+          # Replace only resolved package URLs; integrity hashes remain unchanged.
+          node <<'NODE'
+          const fs = require('fs');
+          const file = 'package-lock.json';
+          const lock = JSON.parse(fs.readFileSync(file, 'utf8'));
+          let changed = 0;
+          for (const pkg of Object.values(lock.packages || {})) {
+            if (pkg && typeof pkg.resolved === 'string') {
+              const next = pkg.resolved
+                .replace(/^https?:\/\/mirrors\.tencent\.com\/npm\//, 'https://registry.npmjs.org/')
+                .replace(/^http:\/\/registry\.npmjs\.org\//, 'https://registry.npmjs.org/');
+              if (next !== pkg.resolved) {
+                pkg.resolved = next;
+                changed++;
+              }
+            }
+          }
+          fs.writeFileSync(file, JSON.stringify(lock, null, 2) + '\n');
+          console.log(`Normalized ${changed} lockfile URLs`);
+          NODE
+
+          if grep -q 'mirrors.tencent.com' package-lock.json; then
+            echo "::error::The lockfile still contains mirrors.tencent.com URLs"
+            exit 1
+          fi
+
+          npm ci --no-audit --no-fund --registry=https://registry.npmjs.org
+
+      - name: Run tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm test
+
+      - name: Build web assets
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run build
+
+      - name: Sync Capacitor Android
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --no-install cap sync android
+          test -f android/app/src/main/assets/public/index.html
+          test -f android/app/src/main/assets/capacitor.config.json
+
+      - name: Decode signing keystore (optional)
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RPHUB_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/rphub-release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            echo "RPHUB_KEYSTORE_FILE=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "Release APK will be signed."
+          else
+            echo "No RPHUB_KEYSTORE_BASE64 secret; release APK will be unsigned."
+          fi
+
+      - name: Assemble APKs
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        shell: bash
+        env:
+          RPHUB_KEYSTORE_PASSWORD: ${{ secrets.RPHUB_KEYSTORE_PASSWORD }}
+          RPHUB_KEY_ALIAS: ${{ secrets.RPHUB_KEY_ALIAS }}
+          RPHUB_KEY_PASSWORD: ${{ secrets.RPHUB_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+
+          BUILD_TYPE="${{ inputs.build_type || 'both' }}"
+          case "$BUILD_TYPE" in
+            debug)   TASKS="assembleDebug" ;;
+            release) TASKS="assembleRelease" ;;
+            *)       TASKS="assembleDebug assembleRelease" ;;
+          esac
+
+          ./gradlew $TASKS --no-daemon --stacktrace
+
+      - name: Collect APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/apk"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          DEBUG_APK="$PROJECT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="$PROJECT_DIR/android/app/build/outputs/apk/release/app-release.apk"
+          RELEASE_UNSIGNED="$PROJECT_DIR/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+
+          SUMMARY_LINES=""
+
+          if [ -f "$DEBUG_APK" ]; then
+            NAME="RP-Hub-Android-${APP_VERSION}-debug-${{ github.run_number }}.apk"
+            cp "$DEBUG_APK" "$OUT/$NAME"
+            echo "DEBUG_NAME=$NAME" >> "$GITHUB_ENV"
+            echo "DEBUG_SHA256=$(sha256sum "$OUT/$NAME" | awk '{print $1}')" >> "$GITHUB_ENV"
+            SUMMARY_LINES="$SUMMARY_LINES|$NAME|$(du -h "$OUT/$NAME" | awk '{print $1}')|"
+          fi
+
+          if [ -f "$RELEASE_APK" ]; then
+            NAME="RP-Hub-Android-${APP_VERSION}-release-${{ github.run_number }}.apk"
+            cp "$RELEASE_APK" "$OUT/$NAME"
+            echo "RELEASE_NAME=$NAME" >> "$GITHUB_ENV"
+            echo "RELEASE_SHA256=$(sha256sum "$OUT/$NAME" | awk '{print $1}')" >> "$GITHUB_ENV"
+            echo "RELEASE_SIGNED=1" >> "$GITHUB_ENV"
+            SUMMARY_LINES="$SUMMARY_LINES|$NAME (signed)|$(du -h "$OUT/$NAME" | awk '{print $1}')|"
+          elif [ -f "$RELEASE_UNSIGNED" ]; then
+            NAME="RP-Hub-Android-${APP_VERSION}-release-unsigned-${{ github.run_number }}.apk"
+            cp "$RELEASE_UNSIGNED" "$OUT/$NAME"
+            echo "RELEASE_NAME=$NAME" >> "$GITHUB_ENV"
+            echo "RELEASE_SHA256=$(sha256sum "$OUT/$NAME" | awk '{print $1}')" >> "$GITHUB_ENV"
+            echo "RELEASE_SIGNED=0" >> "$GITHUB_ENV"
+            SUMMARY_LINES="$SUMMARY_LINES|$NAME (unsigned)|$(du -h "$OUT/$NAME" | awk '{print $1}')|"
+          fi
+
+          if [ -z "$SUMMARY_LINES" ]; then
+            echo "::error::No APK was produced"
+            find "$PROJECT_DIR/android/app/build/outputs" -name '*.apk' -print 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "APK_SUMMARY=$SUMMARY_LINES" >> "$GITHUB_ENV"
+          ls -la "$OUT"
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: RP-Hub-Android-APK-${{ github.run_number }}
+          path: apk/*.apk
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION }}
+
+      - name: Build summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Android APK generated"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Project | \`${PROJECT_DIR}\` |"
+            echo "| Source | ${SOURCE_KIND} |"
+            echo "| Version | \`${APP_VERSION}\` |"
+            echo "| Application ID | \`${APP_ID}\` |"
+            echo "| Min SDK | 24 |"
+            echo "| Target SDK | 36 |"
+            echo ""
+            echo "| APK | Size | SHA256 |"
+            echo "| --- | --- | --- |"
+            if [ -n "${DEBUG_NAME:-}" ]; then
+              echo "| \`${DEBUG_NAME}\` | $(du -h "apk/${DEBUG_NAME}" | awk '{print $1}') | \`${DEBUG_SHA256}\` |"
+            fi
+            if [ -n "${RELEASE_NAME:-}" ]; then
+              echo "| \`${RELEASE_NAME}\` | $(du -h "apk/${RELEASE_NAME}" | awk '{print $1}') | \`${RELEASE_SHA256}\` |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
