@@ -271,9 +271,9 @@ jobs:
           for file in package.json package-lock.json capacitor.config.json \
             android/app/build.gradle \
             android/app/src/main/AndroidManifest.xml \
-            android/app/src/main/java/cn/rphub/dev/MainActivity.java \
-            android/app/src/main/java/cn/rphub/dev/RPHubDisplayPlugin.java \
-            android/app/src/main/java/cn/rphub/dev/RPHubWebDavPlugin.java; do
+            android/app/src/main/java/cn/rphub/app/MainActivity.java \
+            android/app/src/main/java/cn/rphub/app/RPHubDisplayPlugin.java \
+            android/app/src/main/java/cn/rphub/app/RPHubWebDavPlugin.java; do
             if [ ! -f "$file" ]; then
               echo "::error::Missing expected source file: $PROJECT_DIR/$file"
               exit 1
